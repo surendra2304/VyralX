@@ -23,7 +23,6 @@ from app.services.discovery import discover_youtube_videos
 from app.services.pexels import search_videos
 from app.services.rights import append_stock_attribution, source_is_publishable, verified_render_sources
 from app.services.trends import rank_candidates
-from app.services.voiceover import synthesize_voiceover
 
 
 def _require_rights(asset: Asset, db: Session) -> Source:
@@ -80,23 +79,7 @@ def dispatch_agent_task(task_type: str, raw_input: dict[str, Any], db: Session) 
         return {"content_pack_id": record.id, "status": record.status, "content_pack": pack}
 
     if task_type == "content.voiceover":
-        content_id = int(raw_input.get("content_pack_id", 0))
-        record = db.get(ContentPack, content_id)
-        if record is None:
-            raise ValueError("Content pack not found")
-        pack = json.loads(record.pack_json)
-        script = str(pack.get("voiceover") or pack.get("script") or "").strip()
-        if not script:
-            raise ValueError("Content pack contains no voiceover script")
-        output = synthesize_voiceover(script)
-        record.voiceover_path = str(output["file_path"])
-        record.voiceover_status = "ready"
-        db.flush()
-        return {
-            "content_pack_id": record.id,
-            "voiceover_status": record.voiceover_status,
-            "bytes": output["bytes"],
-        }
+        raise ValueError("VyralX renders are subtitle-only; voiceover and narration are disabled")
 
     if task_type == "project.create":
         # FRIDAY may retry a task after a worker restart. A missing project key
@@ -167,13 +150,7 @@ def dispatch_agent_task(task_type: str, raw_input: dict[str, Any], db: Session) 
             mode="json", exclude={"asset_id", "preset", "content_pack_id"}
         )
         if request.content_pack_id is not None:
-            pack = db.get(ContentPack, request.content_pack_id)
-            if pack is None or pack.voiceover_status != "ready" or not pack.voiceover_path:
-                raise ValueError("Generate voiceover before attaching content_pack_id to a render")
-            voice_path = Path(pack.voiceover_path).resolve()
-            if settings.media_dir.resolve() not in voice_path.parents or not voice_path.is_file():
-                raise ValueError("Voiceover file is missing or outside VyralX media storage")
-            options["voiceover_path"] = str(voice_path)
+            raise ValueError("VyralX renders are subtitle-only; content-pack voiceovers are disabled")
         job = RenderJob(
             asset_id=asset.id,
             preset=request.preset,

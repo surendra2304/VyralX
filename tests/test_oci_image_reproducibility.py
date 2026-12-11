@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from scripts.compare_oci_images import (
+from VyralX.scripts.compare_oci_images import (
     OCIArtifactError,
     compare_oci_artifacts,
     inspect_oci_archive,

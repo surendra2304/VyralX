@@ -535,7 +535,7 @@ def test_video_project_task_creates_durable_queued_project():
         "target_seconds": 30,
         "scene_count": 3,
         "confirm_pexels_license": True,
-        "use_voiceover": True,
+        "use_voiceover": False,
     }
     with SessionLocal() as db:
         result = dispatch_agent_task("project.create", payload, db)

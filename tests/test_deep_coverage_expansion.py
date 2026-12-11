@@ -19,7 +19,6 @@ from app.config import get_settings
 from app.database import SessionLocal
 from app.main import app
 from app.models import AgentTask, Asset, ContentPack, PublishJob, RenderJob, Source, VideoProject
-from app.services.forced_alignment import ForcedAlignmentError
 from app.services.project_pipeline import execute_project_pipeline
 from app.services.renderer import render_video_with_moviepy
 from app.services.rights import append_stock_attribution
@@ -331,7 +330,7 @@ def test_task_dispatch_render_validation_branches(tmp_path: Path):
                 db,
             )
 
-        # 5. content_pack_id with unready voiceover
+        # 5. Any content-pack voiceover attachment is retired.
         pack = ContentPack(
             topic="Test",
             pack_json=json.dumps({"topic": "Test"}),
@@ -340,24 +339,16 @@ def test_task_dispatch_render_validation_branches(tmp_path: Path):
         db.add(pack)
         db.flush()
 
-        with pytest.raises(ValueError, match="Generate voiceover before attaching"):
-            dispatch_agent_task(
-                "render.create",
-                {"asset_id": asset.id, "preset": "shorts", "content_pack_id": pack.id},
-                db,
-            )
+        with pytest.raises(ValueError, match="subtitle-only"):
+            dispatch_agent_task("render.create", {"asset_id": asset.id, "preset": "shorts", "content_pack_id": pack.id}, db)
 
-        # 6. content_pack_id with voiceover outside media directory
+        # 6. The same policy applies to old completed voiceover packs.
         pack.voiceover_status = "ready"
         pack.voiceover_path = "/nonexistent/outside/voiceover.mp3"
         db.flush()
 
-        with pytest.raises(ValueError, match="missing or outside VyralX media storage"):
-            dispatch_agent_task(
-                "render.create",
-                {"asset_id": asset.id, "preset": "shorts", "content_pack_id": pack.id},
-                db,
-            )
+        with pytest.raises(ValueError, match="subtitle-only"):
+            dispatch_agent_task("render.create", {"asset_id": asset.id, "preset": "shorts", "content_pack_id": pack.id}, db)
 
 
 def test_task_dispatch_publish_validation_branches(tmp_path: Path):
@@ -615,121 +606,14 @@ def test_worker_process_publish_job_sentinel_denial(tmp_path: Path, monkeypatch:
         db.commit()
 
 
-def test_project_pipeline_word_forced_alignment_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """Verify forced alignment path and fallback when ForcedAlignmentError is raised."""
-    # Create dummy media files
-    render_file = tmp_path / "test_pipe_render.mp4"
-    render_file.write_bytes(b"pipeline render bytes")
-    voice_file = settings.media_dir / f"test_voice_{uuid4().hex[:6]}.mp3"
-    voice_file.write_bytes(b"voice bytes")
+def test_project_pipeline_does_not_use_legacy_voiceover_or_alignment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """The current project pipeline contains no TTS/alignment path."""
+    import inspect
+    from app.services import project_pipeline
+    source = inspect.getsource(project_pipeline.execute_project_pipeline)
+    assert "synthesize_voiceover" not in source
+    assert "align_word_timestamps" not in source
 
-    monkeypatch.setattr(
-        "app.services.project_pipeline.render_montage",
-        lambda *args, **kwargs: str(render_file),
-    )
-    monkeypatch.setattr(
-        "app.services.project_pipeline.probe_media",
-        lambda *args, **kwargs: {"duration_seconds": 15.0, "audio_stream_count": 1, "width": 1080, "height": 1920},
-    )
-    def mock_extract(src, dst, *args, **kwargs):
-        Path(dst).write_bytes(b"\xff\xd8\xff\xe0" + b"\x00" * 20)
-        return str(dst)
-
-    monkeypatch.setattr(
-        "app.services.project_pipeline.extract_thumbnail",
-        mock_extract,
-    )
-    monkeypatch.setattr(
-        "app.services.project_pipeline.analyze_media_signals",
-        lambda *args, **kwargs: {"loudness_lufs": -14.0, "has_black_frames": False, "has_silence_gaps": False},
-    )
-    monkeypatch.setattr(
-        "app.services.project_pipeline.sync_project_memory",
-        lambda *args, **kwargs: {"synced": True},
-    )
-
-    # 1. Forced alignment raises ForcedAlignmentError -> fallback
-    monkeypatch.setattr(settings, "caption_alignment_url", "http://test-aligner:8000")
-    def fail_alignment(*args, **kwargs):
-        raise ForcedAlignmentError("Aligner unavailable")
-
-    monkeypatch.setattr("app.services.project_pipeline.align_word_timestamps", fail_alignment)
-
-    with SessionLocal() as db:
-        source = Source(
-            title="Pipeline Source",
-            platform="pexels",
-            source_url="https://www.pexels.com/video/4004/",
-            license_name="Pexels Content License",
-            permission_reference="https://www.pexels.com/license",
-            rights_verified=True,
-            repeat_use_allowed=True,
-            repeat_use_review_notes="Permitted for repeated video compilation creation.",
-            repeat_use_reviewed_at=datetime.now(timezone.utc),
-            status="verified",
-        )
-        db.add(source)
-        db.flush()
-
-        asset = Asset(
-            source_id=source.id,
-            title="Pipeline Asset",
-            file_path=str(render_file),
-            duration_seconds=15.0,
-            rights_verified=True,
-        )
-        db.add(asset)
-        db.flush()
-
-        pack = ContentPack(
-            topic="Alignment Test",
-            pack_json=json.dumps({
-                "topic": "Alignment Test",
-                "script": "First cue. Second cue. Third cue.",
-                "voiceover": "First cue. Second cue. Third cue.",
-                "scene_plan": [{"search_query": "tech"}],
-            }),
-            voiceover_status="ready",
-            voiceover_path=str(voice_file),
-        )
-        db.add(pack)
-        db.flush()
-
-        proj = VideoProject(
-            project_key="pipe-align-" + uuid4().hex[:8],
-            topic="Alignment Test",
-            video_format="shorts",
-            target_seconds=15,
-            scene_count=1,
-            use_voiceover=True,
-            confirm_pexels_license=True,
-            status="running",
-            content_pack_id=pack.id,
-            primary_asset_id=asset.id,
-            asset_ids_json=json.dumps([asset.id]),
-            attempts=1,
-        )
-        db.add(proj)
-        db.commit()
-        proj_id = proj.id
-
-    with SessionLocal() as db:
-        execute_project_pipeline(proj_id, db)
-
-    with SessionLocal() as db:
-        p = db.get(VideoProject, proj_id)
-        assert p.status == "completed"
-        cp = db.get(ContentPack, p.content_pack_id)
-        pack_data = json.loads(cp.pack_json)
-        assert pack_data.get("caption_alignment_status") == "alignment_fallback"
-
-        # Cleanup
-        db.delete(p)
-        db.delete(cp)
-        db.delete(asset)
-        db.delete(source)
-        db.commit()
-    voice_file.unlink(missing_ok=True)
 
 
 def test_renderer_moviepy_validations():

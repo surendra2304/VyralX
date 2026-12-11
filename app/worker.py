@@ -29,7 +29,7 @@ from app.models import AgentTask, Asset, PublishJob, RenderJob, Source, VideoPro
 from app.services.captions import write_srt
 from app.services.media_quality import analyze_media_signals
 from app.services.montage import render_montage
-from app.services.peers import post_peer_json
+from app.services.peers import post_friday_task_completion, post_peer_json
 from app.services.probe import probe_media
 from app.services.project_pipeline import execute_project_pipeline
 from app.services.renderer import render_video
@@ -46,6 +46,7 @@ from app.services.youtube import (
     clear_upload_success_checkpoint,
     load_upload_session_checkpoint,
     load_upload_success_checkpoint,
+    set_thumbnail,
     upload_session_checkpoint_exists,
     upload_video,
 )
@@ -82,6 +83,98 @@ def _heartbeat(state: str, current_job: str | None = None) -> None:
     temp = path.with_suffix(".tmp")
     temp.write_text(json.dumps(payload), encoding="utf-8")
     temp.replace(path)
+
+
+def _public_framed_render_qa(
+    render_path: str | Path,
+    render_options: dict,
+    privacy_status: str,
+) -> dict | None:
+    """Only subtitle-only source excerpts may pass the public render gate."""
+    if str(privacy_status or "").lower() != "public":
+        return None
+    edit_mode = str(render_options.get("edit_mode") or "").lower()
+    is_source_excerpt = bool(render_options.get("source_video_id")) or edit_mode in {
+        "framed", "commentary", "subtitle_only",
+    }
+    if not is_source_excerpt:
+        return None
+    if edit_mode != "subtitle_only":
+        raise ValueError("Public source excerpts must use subtitle-only editing")
+    if (
+        render_options.get("use_voiceover") is True
+        or bool(str(render_options.get("voiceover_path") or "").strip())
+        or bool(str(render_options.get("narration") or "").strip())
+        or bool(str(render_options.get("narration_path") or "").strip())
+    ):
+        raise ValueError("Public subtitle-only excerpts must not include voiceover or narration")
+    series = str(render_options.get("series") or "").strip().upper()
+    bgm_category = str(render_options.get("bgm_category") or "").strip().upper()
+    if (
+        render_options.get("bgm_real_track") is not True
+        or not series
+        or bgm_category != series
+    ):
+        raise ValueError(
+            "Public subtitle-only excerpts require a category-matched library music track"
+        )
+    from app.services.held_render_qa import run_held_render_qa
+
+    metadata = probe_media(render_path)
+    report = run_held_render_qa(
+        render_path,
+        duration=float(metadata.get("duration_seconds") or 0.0),
+        audio_stream_count=int(metadata.get("audio_stream_count") or 0),
+        ffmpeg_bin=settings.ffmpeg_bin,
+    )
+    required_gates = {"caption_track", "bgm", "watermark", "loudness"}
+    gates = report.get("gates") if isinstance(report, dict) else None
+    gates_complete = isinstance(gates, dict) and required_gates.issubset(gates)
+    gates_passed = gates_complete and all(
+        isinstance(gates[name], dict) and gates[name].get("passed") is True
+        for name in required_gates
+    )
+    if (
+        not isinstance(report, dict)
+        or report.get("passed") is not True
+        or not gates_passed
+    ):
+        failures = (
+            ", ".join(report.get("failed_gates") or [])
+            if isinstance(report, dict)
+            else ""
+        )
+        if not gates_passed and not failures:
+            failures = "incomplete gate evidence"
+        raise ValueError(
+            "Public excerpt render failed machine QA"
+            + (f": {failures}" if failures else ".")
+        )
+    return report
+
+
+def _enforce_source_excerpt_audio_policy(render_options: dict) -> None:
+    """Reject all VyralX render jobs that carry generated narration.
+
+    The public QA gate also measures the final media. This metadata policy is
+    applied to unlisted jobs too, so legacy queued renders cannot bypass the
+    owner's subtitles-only rule by changing visibility.
+    """
+    if (
+        render_options.get("use_voiceover") is True
+        or bool(str(render_options.get("voiceover_path") or "").strip())
+        or bool(str(render_options.get("narration") or "").strip())
+        or bool(str(render_options.get("narration_path") or "").strip())
+    ):
+        raise ValueError("VyralX renders must not include voiceover or narration")
+    edit_mode = str(render_options.get("edit_mode") or "").lower()
+    is_source_excerpt = bool(render_options.get("source_video_id")) or edit_mode in {
+        "framed", "commentary", "subtitle_only",
+    }
+    if not is_source_excerpt:
+        return
+    if edit_mode != "subtitle_only":
+        raise ValueError("Source excerpts must use subtitle-only editing")
 
 
 def claim_render_job(db: Session) -> int | None:
@@ -252,7 +345,47 @@ def process_video_project(project_id: int) -> None:
             _heartbeat("idle")
 
 
+def _notify_friday_task_completion(
+    *, task_id: str, correlation_id: str, source_agent: str,
+    status: str, result: str, error: str,
+) -> None:
+    """Send a terminal task receipt back to FRIDAY when it dispatched the work."""
+    if (
+        str(source_agent or "").strip().casefold() != "friday"
+        or not task_id
+        or correlation_id != task_id
+    ):
+        return
+    for attempt in range(3):
+        try:
+            post_friday_task_completion(
+                task_id=task_id,
+                status=status,
+                result=result[:19_000],
+                error=error[:3_000],
+            )
+            log.info("FRIDAY completion callback recorded task_id=%s status=%s", task_id, status)
+            return
+        except Exception as exc:
+            response = getattr(exc, "response", None)
+            status_code = getattr(response, "status_code", None)
+            if status_code is not None and 400 <= int(status_code) < 500:
+                log.warning(
+                    "FRIDAY completion callback rejected task_id=%s status=%s http_status=%s",
+                    task_id, status, status_code,
+                )
+                return
+            if attempt == 2:
+                log.warning(
+                    "FRIDAY completion callback failed task_id=%s status=%s error_type=%s",
+                    task_id, status, type(exc).__name__,
+                )
+                return
+            time.sleep(0.25 * (attempt + 1))
+
+
 def process_agent_task(task_id: int) -> None:
+    callback: dict[str, str] | None = None
     with SessionLocal() as db:
         task = db.get(AgentTask, task_id)
         if task is None:
@@ -285,7 +418,18 @@ def process_agent_task(task_id: int) -> None:
                 task.completed_at = utcnow()
                 task.updated_at = utcnow()
             db.commit()
+            if task is not None and task.status in {"completed", "failed"}:
+                callback = {
+                    "task_id": task.task_id,
+                    "correlation_id": task.correlation_id,
+                    "source_agent": task.source_agent,
+                    "status": task.status,
+                    "result": task.result_json or "",
+                    "error": task.error or "",
+                }
             _heartbeat("idle")
+    if callback is not None:
+        _notify_friday_task_completion(**callback)
 
 
 def process_render_job(job_id: int) -> None:
@@ -320,6 +464,7 @@ def process_render_job(job_id: int) -> None:
             _heartbeat("busy", f"render:{job.id}")
             caption_path: Path | None = None
             try:
+                _enforce_source_excerpt_audio_policy(options)
                 segments = options.get("subtitle_segments") or []
                 if segments:
                     caption_path = write_srt(segments, settings.data_dir / f"captions-job-{job.id}.srt")
@@ -331,7 +476,8 @@ def process_render_job(job_id: int) -> None:
                     target_seconds=target_sec,
                     fit_mode=str(options.get("fit_mode", "pad")),
                     subtitle_file=caption_path,
-                    voiceover_path=options.get("voiceover_path") or None,
+                    voiceover_path=None,
+                    bgm_path=options.get("bgm_path") or None,
                     cpu_threads=settings.render_max_cpu_threads,
                     max_memory_mb=settings.render_max_memory_mb,
                     normalize_loudness=True,
@@ -401,6 +547,7 @@ def process_render_job(job_id: int) -> None:
         _heartbeat("busy", f"render:{job.id}")
         caption_path = None
         try:
+            _enforce_source_excerpt_audio_policy(options)
             segments = options.get("subtitle_segments") or []
             if segments:
                 caption_path = write_srt(segments, settings.data_dir / f"captions-job-{job.id}.srt")
@@ -412,7 +559,7 @@ def process_render_job(job_id: int) -> None:
                 trim_end_seconds=options.get("trim_end_seconds"),
                 fit_mode=str(options.get("fit_mode", "pad")),
                 subtitle_file=caption_path,
-                voiceover_path=options.get("voiceover_path") or None,
+                voiceover_path=None,
                 cpu_threads=settings.render_max_cpu_threads,
                 max_memory_mb=settings.render_max_memory_mb,
                 normalize_loudness=True,
@@ -461,6 +608,28 @@ def process_render_job(job_id: int) -> None:
             job.updated_at = utcnow()
             db.commit()
             _heartbeat("idle")
+
+
+def _apply_job_thumbnail(job: PublishJob, video_id: str) -> bool:
+    """Attach the job's stored thumbnail after a successful upload.
+
+    Non-fatal by design: the video is already on YouTube, so a missing or
+    rejected thumbnail is logged and reported, never raised — the publish
+    job must not be marked failed over its thumbnail.
+    """
+    thumbnail_path = str(getattr(job, "thumbnail_path", "") or "").strip()
+    if not thumbnail_path:
+        return False
+    try:
+        set_thumbnail(video_id, thumbnail_path)
+    except Exception as exc:
+        log.warning(
+            "Thumbnail attach failed job_id=%s video_id=%s: %s",
+            job.id, video_id, str(exc)[:300],
+        )
+        return False
+    log.info("Thumbnail attached job_id=%s video_id=%s", job.id, video_id)
+    return True
 
 
 def process_publish_job(job_id: int) -> None:
@@ -544,6 +713,20 @@ def process_publish_job(job_id: int) -> None:
             except Exception as probe_err:
                 log.debug("Media signal probe bypassed or unavailable: %s", probe_err)
 
+            # Public viral excerpts require the four machine-QA gates on the
+            # finished render. The renderer's earlier caption check is not a
+            # substitute for verifying the exact file that will be uploaded.
+            render_options = json.loads(render.options_json or "{}")
+            _enforce_source_excerpt_audio_policy(render_options)
+            if str(job.privacy_status or "").lower() == "public":
+                qa_report = _public_framed_render_qa(
+                    render.output_path, render_options, job.privacy_status
+                )
+                if qa_report is not None:
+                    render_options["public_publish_qa"] = qa_report
+                    render.options_json = json.dumps(render_options, ensure_ascii=False)
+                    db.commit()
+
             # If signal analysis ran on valid decoded media, enforce quality criteria
             if signal_analysis and signal_analysis.get("status") == "analyzed":
                 black_intervals = signal_analysis.get("black_intervals") or []
@@ -626,13 +809,14 @@ def process_publish_job(job_id: int) -> None:
                 description=job.description,
                 tags=json.loads(job.tags_json or "[]"),
                 privacy_status=job.privacy_status,
-                category_id=settings.youtube_category_id,
+                category_id=getattr(job, "category_id", "") or settings.youtube_category_id,
                 scheduled_at=job.scheduled_at,
                 publish_job_id=job.id,
                 upload_attempt=job.attempts,
             )
             job.youtube_video_id = video_id
             job.status = "uploaded"
+            _apply_job_thumbnail(job, video_id)
             job.error = ""
             log.info("YouTube upload completed job_id=%s video_id=%s", job.id, video_id)
             record_media_file(

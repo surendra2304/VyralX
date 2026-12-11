@@ -166,6 +166,11 @@ class ContentEngine:
         shares: int = 0, comments: int = 0, watch_time_sec: float = 0.0
     ) -> ContentItem:
         """Record engagement metrics for content."""
+        # TASK-P22-459: negative increments would drive the totals
+        # negative and leave audience_score stale (the views > 0 guard
+        # below never fires again); reject them at the boundary.
+        if min(views, likes, shares, comments, watch_time_sec) < 0:
+            raise ValueError("engagement increments must not be negative")
         content = self._content.get(content_id)
         if not content:
             raise ValueError(f"Content {content_id} not found")

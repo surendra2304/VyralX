@@ -40,6 +40,8 @@ ADDITIVE_COLUMNS: dict[str, dict[str, str]] = {
         "completed_at": "TIMESTAMP",
         "updated_at": "TIMESTAMP",
         "approved_at": "TIMESTAMP",
+        "thumbnail_path": "VARCHAR(2048) NOT NULL DEFAULT ''",
+        "category_id": "VARCHAR(8) NOT NULL DEFAULT ''",
     },
     "content_packs": {
         "voiceover_path": "VARCHAR(2048) NOT NULL DEFAULT ''",
@@ -56,6 +58,7 @@ ADDITIVE_COLUMNS: dict[str, dict[str, str]] = {
         "trend_source_url": "VARCHAR(2048) NOT NULL DEFAULT ''",
         "trend_score": "FLOAT NOT NULL DEFAULT 0",
         "confirm_pexels_repeat_use": "BOOLEAN NOT NULL DEFAULT FALSE",
+        "review_required": "BOOLEAN NOT NULL DEFAULT FALSE",
     },
     "agent_tasks": {
         "idempotency_key": "VARCHAR(160)",
@@ -97,8 +100,19 @@ def _oracle_declaration(declaration: str) -> str:
     # CLOB cannot carry a NOT NULL default of '' on Oracle ('' is NULL).
     if "CLOB" in translated:
         translated = translated.replace("NOT NULL", "").replace("DEFAULT ''", "").strip()
-    if translated.endswith("DEFAULT ''"):
-        translated = translated[: -len("DEFAULT ''")].strip()
+    if "DEFAULT ''" in translated:
+        # '' is NULL on Oracle, so a column declared NOT NULL DEFAULT '' has
+        # no usable default: adding it to a populated table fails with
+        # ORA-01758 (the PR #882 publish_jobs incident — thumbnail_path and
+        # category_id crash-looped the production service). Drop both the
+        # default and the NOT NULL; the column is added nullable and the
+        # application's Python-side defaults supply '' for new rows.
+        translated = translated.replace("NOT NULL", "").replace("DEFAULT ''", "")
+        translated = " ".join(translated.split())
+    if "NOT NULL" in translated and "DEFAULT" not in translated:
+        # A bare NOT NULL column with no default at all cannot be added to a
+        # populated Oracle table either (same ORA-01758). Add it nullable.
+        translated = " ".join(translated.replace("NOT NULL", "").split())
     return translated
 
 

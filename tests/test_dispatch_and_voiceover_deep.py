@@ -173,13 +173,8 @@ def test_task_dispatch_deep(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     try:
         with SessionLocal() as db:
             # 1. content.voiceover
-            monkeypatch.setattr(
-                "app.services.task_dispatch.synthesize_voiceover",
-                lambda text: {"file_path": str(dummy_media), "bytes": 2000},
-            )
-            vo_res = dispatch_agent_task("content.voiceover", {"content_pack_id": pack_id}, db)
-            assert vo_res["voiceover_status"] == "ready"
-            assert vo_res["bytes"] == 2000
+            with pytest.raises(ValueError, match="subtitle-only"):
+                dispatch_agent_task("content.voiceover", {"content_pack_id": pack_id}, db)
 
             # 2. project.create (both fresh and replay)
             proj_payload = {

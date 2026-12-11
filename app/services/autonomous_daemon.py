@@ -17,11 +17,9 @@ Runs continuously in the background to autonomously produce and publish high-vol
 """
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 import math
-import os
 import shutil
 import signal
 import subprocess
@@ -30,12 +28,13 @@ import time
 import uuid
 from pathlib import Path
 
+import asyncio
 import edge_tts
+
 
 from app.config import get_settings
 from app.database import SessionLocal
-import app.models as models
-from app.models import Asset, ContentPack, PublishJob, RenderJob, Source, VideoProject, utcnow
+from app.models import Asset, ContentPack, PublishJob, RenderJob, VideoProject, utcnow
 from app.services.captions import segment_script, write_ass, write_srt
 from app.services.montage import render_montage
 from app.services.thumbnail import create_viral_thumbnail
@@ -329,6 +328,13 @@ def retry_pending_publishes(db: SessionLocal):
 
 
 def execute_production_cycle(cfg: dict, db: SessionLocal, *, publish: bool = True) -> dict:
+    """Reject the obsolete voiceover-first publisher; use the subtitle-only lane."""
+    raise RuntimeError(
+        "Narrated autonomous production is disabled; VyralX must render subtitles with matched background music only"
+    )
+
+    # Retained as historical implementation below; unreachable while the
+    # owner's subtitle-only policy applies globally.
     settings = get_settings()
     topic = cfg["topic"]
     script = cfg["script"]

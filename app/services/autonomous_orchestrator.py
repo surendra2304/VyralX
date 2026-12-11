@@ -319,7 +319,7 @@ class AutonomousChannelOrchestrator:
                 confirm_pexels_license=True,
                 # Do not opt into reuse permission by inference.
                 confirm_pexels_repeat_use=False,
-                use_voiceover=True,
+                use_voiceover=False,
                 status="queued",
                 created_at=utcnow(),
                 updated_at=utcnow(),

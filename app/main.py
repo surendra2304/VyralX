@@ -25,7 +25,6 @@ from app.schemas import (
     AgentTaskCancelRequest,
     AgentTaskRequest,
     ContentGenerationRequest,
-    ContentVoiceoverRequest,
     DiscoveryRequest,
     DistributionPackageRequest,
     PexelsImportRequest,
@@ -48,7 +47,6 @@ from app.services.probe import probe_media
 from app.services.discovery import discover_youtube_videos
 from app.services.trends import rank_candidates
 from app.services.content import generate_content_pack
-from app.services.voiceover import synthesize_voiceover
 from app.services.thumbnail import extract_thumbnail
 from app.services.youtube_analytics import fetch_video_metrics
 from app.services.peers import configured_peers, peer_health
@@ -81,9 +79,67 @@ app = FastAPI(title="VyralX", version="0.2.0",
               description="Video discovery, editing, and YouTube publishing agent")
 
 
+def _queue_worker_should_start(cfg) -> bool:
+    """Decide whether this process consumes VyralX's durable queues.
+
+    TASK-VYR-002: the task APIs (POST /api/v1/tasks, POST /v1/task/execute)
+    persist AgentTask/VideoProject/RenderJob/PublishJob rows for
+    app.worker to execute, but no deployed unit runs app.worker — the only
+    consumer was the viral autopilot script's drain phase (every ~5h, and
+    only after it produced a video), so API-submitted tasks sat "queued"
+    indefinitely. The always-on app process is the one place the consumer
+    can live without new units. Auto mode (queue_worker_enabled=None)
+    starts it only in production, so test/dev imports never spawn it;
+    QUEUE_WORKER_ENABLED forces the decision either way.
+    """
+    if cfg.queue_worker_enabled is not None:
+        return bool(cfg.queue_worker_enabled)
+    return cfg.app_env.lower() in ("production", "prod")
+
+
+_queue_worker_started = False
+
+
+@app.on_event("startup")
+def _start_queue_worker() -> None:
+    global _queue_worker_started
+    if _queue_worker_started or not _queue_worker_should_start(settings):
+        return
+    _queue_worker_started = True
+    import threading
+    import time
+
+    def _loop() -> None:
+        try:
+            from app.worker import run_once
+        except Exception:
+            log.exception("Queue worker could not import app.worker; tasks will not be consumed by this process")
+            return
+        while True:
+            try:
+                worked = run_once()
+            except Exception:
+                log.exception("Queue worker iteration failed; continuing")
+                worked = False
+            if not worked:
+                time.sleep(max(0.5, settings.worker_poll_seconds))
+
+    threading.Thread(target=_loop, name="vyralx-queue-worker", daemon=True).start()
+    log.info("In-process queue worker started (durable task queues will be consumed)")
+
+
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "vyralx", "version": app.version}
+    # TASK-OBS-003: label this for what it is — process liveness, the fleet
+    # convention every other agent's /health already follows. Dependency
+    # truth lives in /ready (database, ffmpeg, worker, media warehouse).
+    return {
+        "status": "ok",
+        "service": "vyralx",
+        "version": app.version,
+        "evidence_class": "process_liveness",
+        "observed_at": datetime.now(timezone.utc).isoformat(),
+    }
 
 
 @app.get("/ready")
@@ -142,16 +198,16 @@ label{display:block;color:#cbd7ef;font-size:.84rem;margin:10px 0 6px}input,selec
 <header><div><h1>VyralX <span style="color:var(--accent)">/ Control Room</span></h1><p>Discover, script, produce, review, publish and measure.</p></div><span class="pill" id="health">Checking service...</span></header>
 <section class="card" style="margin-top:16px"><h2>Service access</h2><div class="row2"><div><label for="apiKey">API key (kept only in this browser tab session)</label><input id="apiKey" type="password" autocomplete="off" placeholder="Required outside development mode"></div><div><label>&nbsp;</label><div class="actions"><button onclick="saveKey()">Use key</button><button class="secondary" onclick="refreshAll()">Refresh dashboard</button><button class="secondary" onclick="checkIntegrations(this)">Check integrations</button><button class="secondary" onclick="clearKey()">Clear key</button></div></div></div><p class="sub">The dashboard does not embed secrets in HTML. Do not use development mode on a public endpoint.</p><pre class="output" id="statusOut">Loading status...</pre><pre class="output" id="integrationOut">Integration configuration has not been checked.</pre></section>
 <div class="grid">
-<section class="card span" id="projectBuilder"><h2>Automatic topic-to-video project</h2><p>One request queues original script generation through Inference, licensed Pexels scene selection/import, local narration, timed captions, FFmpeg montage, thumbnail, and a completed render ready for manual review.</p><div class="row2"><div><label for="projectTopic">Topic</label><input id="projectTopic" value="How wind turbines generate electricity" maxlength="500"></div><div><label for="projectFormat">Format</label><select id="projectFormat"><option value="shorts">Shorts (9:16)</option><option value="long">Long form (16:9)</option></select></div></div><div class="row2"><div><label for="projectDuration">Target duration (seconds)</label><input id="projectDuration" type="number" value="45" min="15" max="600"></div><div><label for="projectScenes">Stock scenes</label><select id="projectScenes"><option value="2">2 scenes</option><option value="3">3 scenes</option><option value="4" selected>4 scenes</option></select></div></div><div class="row2"><div><label for="projectAudience">Audience</label><input id="projectAudience" value="general audience" maxlength="200"></div><div><label for="projectTone">Tone</label><input id="projectTone" value="clear, energetic and factual" maxlength="200"></div></div><label><input id="projectVoiceover" type="checkbox" checked> Generate narration (default: local eSpeak; optional external TTS)</label><label><input id="projectLicense" type="checkbox"> I have reviewed the Pexels Content License and confirm the intended use is permitted.</label><label><input id="projectRepeatUse" type="checkbox"> I separately confirmed that the license permits using these clips in future VyralX videos, subject to its restrictions.</label><div class="actions"><button onclick="createVideoProject(this)">Create full video project</button><button class="secondary" onclick="loadProjects(this)">Refresh project jobs</button></div><p class="notice">This workflow searches and imports licensed stock clips; it does not download or reuse unrelated creators' YouTube/Instagram/TikTok videos.</p><div id="projectList"></div></section>
+<section class="card span" id="projectBuilder"><h2>Automatic topic-to-video project</h2><p>One request queues original script generation through Inference, licensed Pexels scene selection/import, subtitle generation, matched background music, FFmpeg montage, thumbnail, and a completed render ready for manual review.</p><div class="row2"><div><label for="projectTopic">Topic</label><input id="projectTopic" value="How wind turbines generate electricity" maxlength="500"></div><div><label for="projectFormat">Format</label><select id="projectFormat"><option value="shorts">Shorts (9:16)</option><option value="long">Long form (16:9)</option></select></div></div><div class="row2"><div><label for="projectDuration">Target duration (seconds)</label><input id="projectDuration" type="number" value="45" min="15" max="600"></div><div><label for="projectScenes">Stock scenes</label><select id="projectScenes"><option value="2">2 scenes</option><option value="3">3 scenes</option><option value="4" selected>4 scenes</option></select></div></div><div class="row2"><div><label for="projectAudience">Audience</label><input id="projectAudience" value="general audience" maxlength="200"></div><div><label for="projectTone">Tone</label><input id="projectTone" value="clear, energetic and factual" maxlength="200"></div></div><p class="notice">Every VyralX video uses subtitles only, with matched background music and no narration.</p><label><input id="projectLicense" type="checkbox"> I have reviewed the Pexels Content License and confirm the intended use is permitted.</label><label><input id="projectRepeatUse" type="checkbox"> I separately confirmed that the license permits using these clips in future VyralX videos, subject to its restrictions.</label><div class="actions"><button onclick="createVideoProject(this)">Create full video project</button><button class="secondary" onclick="loadProjects(this)">Refresh project jobs</button></div><p class="notice">This workflow searches and imports licensed stock clips; it does not download or reuse unrelated creators' YouTube/Instagram/TikTok videos.</p><div id="projectList"></div></section>
 <section class="card"><h2>1. YouTube discovery</h2><label for="ytQuery">Topic or keyword</label><input id="ytQuery" value="AI productivity" maxlength="200"><div class="row2"><div><label>Sort</label><select id="ytOrder"><option value="viewCount">Views</option><option value="date">Newest</option><option value="relevance">Relevance</option><option value="rating">Rating</option></select></div><div><label>Results</label><select id="ytCount"><option>5</option><option selected>10</option><option>15</option><option>25</option></select></div></div><button onclick="discoverYouTube(this)">Find videos</button><p class="sub">Metadata only. Discovery does not grant permission to download or repost.</p></section>
 <section class="card"><h2>2. Pexels stock footage</h2><label for="pxQuery">Search stock clips</label><input id="pxQuery" value="technology workspace" maxlength="200"><div class="row2"><div><label>Orientation</label><select id="pxOrientation"><option value="portrait">Portrait</option><option value="landscape">Landscape</option><option value="square">Square</option></select></div><div><label>Results</label><select id="pxCount"><option>5</option><option selected>10</option><option>20</option><option>25</option></select></div></div><button onclick="discoverPexels(this)">Search licensed stock</button><p class="sub">Review Pexels terms and the source details before import.</p></section>
 <section class="card"><h2>3. Create original script</h2><label for="topic">Video topic</label><input id="topic" value="How solar panels work" maxlength="500"><div class="row2"><div><label>Format</label><select id="format"><option value="shorts">Shorts (vertical)</option><option value="long">Long form (landscape)</option></select></div><div><label>Target seconds</label><input id="duration" type="number" value="45" min="15" max="1800"></div></div><label for="audience">Audience</label><input id="audience" value="general audience" maxlength="200"><label for="tone">Tone</label><input id="tone" value="clear, energetic and factual" maxlength="200"><button onclick="generateContent(this)">Generate content pack</button><p class="sub">Uses the real Inference task API. Output requires editor and fact-check review.</p></section>
 <section class="card"><h2>4. Register a permitted source</h2><label>Title</label><input id="sourceTitle" placeholder="Source title" maxlength="300"><label>Source URL or permission record</label><input id="sourceUrl" placeholder="https://..." maxlength="2048"><div class="row2"><div><label>Platform</label><select id="sourcePlatform"><option value="manual">Manual / owned</option><option value="pexels">Pexels</option><option value="youtube">YouTube</option><option value="other">Other</option></select></div><div><label>Creator / owner</label><input id="sourceCreator" placeholder="Creator or owner" maxlength="300"></div></div><label>License name</label><input id="licenseName" placeholder="Owned / written permission / Pexels Content License" maxlength="200"><label>Permission evidence URL or reference</label><input id="permissionRef" placeholder="Link to the license or permission evidence" maxlength="2048"><label>Notes</label><textarea id="sourceNotes" placeholder="Record restrictions, attribution and reuse scope"></textarea><label><input id="rightsConfirm" type="checkbox"> I reviewed the rights evidence and confirm this intended use is permitted.</label><label><input id="sourceRepeatUseAllowed" type="checkbox"> I separately reviewed the evidence and confirmed that this source may be reused in multiple VyralX videos.</label><label>Evidence-backed repeat-use review notes</label><textarea id="sourceRepeatUseNotes" maxlength="1000" placeholder="Required when repeat use is allowed: record the license clause or written permission scope"></textarea><button onclick="createSource(this)">Register source</button><p class="notice">First use requires verified rights evidence. Repeat use remains disabled unless its specific scope is reviewed.</p><hr style="border-color:var(--line);margin:16px 0"><h3>Review repeat-use permission for an existing source</h3><label>Existing source ID</label><input id="repeatSourceId" type="number" min="1" placeholder="Source ID from the sources list"><label><input id="reviewRepeatUseAllowed" type="checkbox"> Evidence explicitly permits repeat use</label><label>Review note</label><textarea id="reviewRepeatUseNotes" maxlength="1000" placeholder="Explain the license terms or permission evidence reviewed (at least 10 characters)"></textarea><button class="secondary" onclick="reviewSourceRepeatUse(this)">Save repeat-use review</button><p class="sub">Reviewing permission changes policy metadata only; it does not alter or grant the underlying rights.</p></section>
 <section class="card"><h2>5. Import local media</h2><label>Video file</label><input id="mediaFile" type="file" accept=".mp4,.mov,.mkv,.webm,.m4v,video/*"><label>Asset title</label><input id="assetTitle" placeholder="Asset title" maxlength="300"><label>Verified source ID</label><input id="assetSourceId" type="number" min="1" placeholder="Source ID (required for render rights gate)"><button onclick="uploadAsset(this)">Upload and inspect</button><p class="sub">Media size limit is configured by MAX_UPLOAD_MB. The upload is probed by FFprobe.</p></section>
 <section class="card"><h2>6. Import Pexels stock</h2><label>Pexels video ID</label><input id="pexelsVideoId" type="number" min="1" placeholder="Copy from search results"><label>Video file ID</label><input id="pexelsFileId" type="number" min="1" placeholder="Choose a returned MP4 file ID"><label>Asset title (optional)</label><input id="pexelsTitle" placeholder="Stock clip title" maxlength="300"><label><input id="pexelsConfirm" type="checkbox"> I reviewed the Pexels Content License for this use.</label><label><input id="pexelsRepeatUse" type="checkbox"> I separately confirmed that the license permits reuse of this clip in future VyralX videos, subject to its restrictions.</label><button onclick="importPexels(this)">Import reviewed stock clip</button></section>
-<section class="card"><h2>7. Render video</h2><label>Asset ID</label><input id="renderAssetId" type="number" min="1" placeholder="Asset ID with verified source rights"><div class="row2"><div><label>Preset</label><select id="renderPreset"><option value="shorts">Shorts 9:16</option><option value="long">Landscape 16:9</option><option value="square">Square 1:1</option></select></div><div><label>Fit</label><select id="fitMode"><option value="pad">Pad</option><option value="crop">Crop</option></select></div></div><div class="row2"><div><label>Trim start (sec)</label><input id="trimStart" type="number" min="0" value="0"></div><div><label>Trim end (optional, sec)</label><input id="trimEnd" type="number" min="0" placeholder="End of source"></div></div><label>Subtitle cues (JSON array, optional)</label><textarea id="subtitleJson" placeholder='[{"start_seconds":0,"end_seconds":2.5,"text":"Opening caption"}]'></textarea><label>Content pack ID for voiceover (optional)</label><input id="voicePackId" type="number" min="1" placeholder="Generate TTS first"><button onclick="queueRender(this)">Queue render</button><p class="sub">Runs in the background. Poll the render jobs below for progress.</p></section>
+<section class="card"><h2>7. Render video</h2><label>Asset ID</label><input id="renderAssetId" type="number" min="1" placeholder="Asset ID with verified source rights"><div class="row2"><div><label>Preset</label><select id="renderPreset"><option value="shorts">Shorts 9:16</option><option value="long">Landscape 16:9</option><option value="square">Square 1:1</option></select></div><div><label>Fit</label><select id="fitMode"><option value="pad">Pad</option><option value="crop">Crop</option></select></div></div><div class="row2"><div><label>Trim start (sec)</label><input id="trimStart" type="number" min="0" value="0"></div><div><label>Trim end (optional, sec)</label><input id="trimEnd" type="number" min="0" placeholder="End of source"></div></div><label>Subtitle cues (JSON array, optional)</label><textarea id="subtitleJson" placeholder='[{"start_seconds":0,"end_seconds":2.5,"text":"Opening caption"}]'></textarea><p class="sub">Renders are subtitle-only; background music is added on automatic projects.</p><button onclick="queueRender(this)">Queue render</button><p class="sub">Runs in the background. Poll the render jobs below for progress.</p></section>
 <section class="card" id="publishCard"><h2>8. Publish review</h2><label>Asset ID</label><input id="publishAssetId" type="number" min="1" placeholder="Source asset ID"><label>Completed render job ID</label><input id="publishRenderId" type="number" min="1" placeholder="Completed render ID"><label>YouTube title</label><input id="publishTitle" maxlength="100" placeholder="Video title"><label>Description</label><textarea id="publishDescription" maxlength="5000" placeholder="Video description and attribution"></textarea><label>Tags (comma separated)</label><input id="publishTags" placeholder="ai, technology, education"><div class="row2"><div><label>Privacy</label><select id="privacy"><option value="private">Private</option><option value="unlisted">Unlisted</option><option value="public">Public</option></select></div><div><label>Schedule (optional)</label><input id="publishAt" type="datetime-local"></div></div><label><input id="publishRights" type="checkbox"> I verified rights and reviewed this rendered video and metadata.</label><button onclick="requestPublish(this)">Create review request</button><button class="secondary" onclick="refreshJobs(this)">Refresh jobs</button><p class="notice">The final upload requires API-side approval, a valid OAuth token and publishing enabled.</p></section>
-<section class="card"><h2>9. Content and voiceover</h2><label>Content pack ID</label><input id="voiceContentId" type="number" min="1" placeholder="Content pack ID"><button onclick="generateVoiceover(this)">Generate voiceover (optional)</button><p class="sub">Requires INFERENCE_TTS_URL, model and a verified compatible TTS service.</p><label>Render job ID for thumbnail</label><input id="thumbJobId" type="number" min="1" placeholder="Completed render ID"><label>Thumbnail timestamp (sec)</label><input id="thumbTime" type="number" min="0" value="1"><button onclick="createThumbnail(this)">Create thumbnail</button></section>
+<section class="card"><h2>9. Subtitle-only video policy</h2><p class="sub">Every VyralX video uses on-screen subtitles only, with matched background music. Voiceover and narration are disabled.</p><label>Render job ID for thumbnail</label><input id="thumbJobId" type="number" min="1" placeholder="Completed render ID"><label>Thumbnail timestamp (sec)</label><input id="thumbTime" type="number" min="0" value="1"><button onclick="createThumbnail(this)">Create thumbnail</button></section>
 <section class="card"><h2>10. YouTube performance</h2><p class="sub">Read public view, like and comment counters for VyralX-uploaded videos.</p><button onclick="refreshAnalytics(this)">Refresh YouTube metrics</button><button class="secondary" onclick="loadAnalytics(this)">Load stored metrics</button></section>
 </div>
 <section class="card"><h2>Job & catalog snapshot</h2><div class="actions"><button class="secondary" onclick="loadSourcesAssets(this)">Sources and assets</button><button class="secondary" onclick="refreshJobs(this)">Render and publish jobs</button><button class="secondary" onclick="loadContent(this)">Content packs</button><button class="secondary" onclick="loadAnalytics(this)">Analytics</button><button class="secondary" onclick="loadManifest(this)">Agent manifest</button><button class="secondary" onclick="loadTasks(this)">FRIDAY tasks</button></div><pre class="output" id="actionOut">Choose an operation. Responses will appear here.</pre><div id="jobTables"></div></section>
@@ -189,7 +245,7 @@ async function createVideoProject(button){
    topic:$('projectTopic').value,video_format:$('projectFormat').value,
    target_seconds:Number($('projectDuration').value),scene_count:Number($('projectScenes').value),
    audience:$('projectAudience').value,tone:$('projectTone').value,
-   confirm_pexels_license:true,confirm_pexels_repeat_use:$('projectRepeatUse').checked,use_voiceover:$('projectVoiceover').checked
+   confirm_pexels_license:true,confirm_pexels_repeat_use:$('projectRepeatUse').checked,use_voiceover:false
   }});
  });
 }
@@ -217,7 +273,7 @@ async function loadProjects(button){
     qaSummary.textContent='Production QA: '+String(qa.status||'not_available').replaceAll('_',' ').toUpperCase()+' · '+String(qa.passed_count||0)+' passed · '+String(qa.warning_count||0)+' warnings';
     qaDetails.appendChild(qaSummary);
     const qaNote=document.createElement('p');qaNote.className='notice';
-    qaNote.textContent='This report is a technical review aid, not publish approval. Review the rendered video, spoken narration, caption synchronization, facts, and rights before publishing.';
+    qaNote.textContent='This report is a technical review aid, not publish approval. Review the rendered video, subtitle timing, background music, facts, and rights before publishing.';
     qaDetails.appendChild(qaNote);
     const qaList=document.createElement('ul');
     for(const check of qa.checks){
@@ -304,7 +360,7 @@ async function importPexels(button){return run(button,async()=>{
 async function queueRender(button){return run(button,async()=>{
  const body={asset_id:asInt('renderAssetId'),preset:$('renderPreset').value,fit_mode:$('fitMode').value,trim_start_seconds:Number($('trimStart').value||0)};
  if($('trimEnd').value.trim())body.trim_end_seconds=Number($('trimEnd').value);
- if($('voicePackId').value.trim())body.content_pack_id=asInt('voicePackId');
+ if($('voicePackId').value.trim())throw new Error('Content-pack voiceovers are disabled; VyralX videos are subtitle-only.');
  if($('subtitleJson').value.trim())body.subtitle_segments=JSON.parse($('subtitleJson').value);
  return api('/api/render',{method:'POST',body});
 })}
@@ -316,7 +372,6 @@ async function requestPublish(button){return run(button,async()=>{
  await refreshJobs();
  return result;
 })}
-async function generateVoiceover(button){return run(button,async()=>api('/api/content/'+asInt('voiceContentId')+'/voiceover',{method:'POST'}))}
 async function createThumbnail(button){return run(button,async()=>api('/api/thumbnails',{method:'POST',body:{render_job_id:asInt('thumbJobId'),timestamp_seconds:Number($('thumbTime').value||0)}}))}
 async function refreshAnalytics(button){return run(button,async()=>api('/api/analytics/refresh',{method:'POST'}))}
 async function loadAnalytics(button){return run(button,async()=>api('/api/analytics'))}
@@ -456,6 +511,7 @@ def _project_summary(project: VideoProject, db: Session | None = None) -> dict:
             })
     return {
         "project_id": project.id, "project_key": project.project_key, "topic": project.topic,
+        "review_required": bool(project.review_required),
         "content_preview": content_preview,
         "auto_discover_trend": project.auto_discover_trend, "trend_query": project.trend_query,
         "trend_max_results": project.trend_max_results, "trend_source_video_id": project.trend_source_video_id,
@@ -770,6 +826,29 @@ def analytics_summary_route(db: Session = Depends(get_db)):
         cohorts[tier] = cohorts.get(tier, 0) + 1
 
     avg_engagement = calculate_engagement_rate(total_views, total_likes, total_comments)
+
+    titles = {
+        job.youtube_video_id: job.title
+        for job in db.scalars(
+            select(PublishJob).where(
+                PublishJob.youtube_video_id.in_([m.youtube_video_id for m in metrics])
+            )
+        ).all()
+    }
+
+    def _performer(m: VideoMetric) -> dict:
+        return {
+            "youtube_video_id": m.youtube_video_id,
+            "publish_job_id": m.publish_job_id,
+            "title": titles.get(m.youtube_video_id, ""),
+            "view_count": m.view_count,
+            "like_count": m.like_count,
+            "comment_count": m.comment_count,
+            "engagement_rate": calculate_engagement_rate(m.view_count, m.like_count, m.comment_count),
+            "performance_tier": classify_performance_tier(m.view_count, m.like_count, m.comment_count),
+        }
+
+    # metrics is already ordered by views desc: head = top, tail = bottom.
     return {
         "total_videos_tracked": len(metrics),
         "total_views": total_views,
@@ -777,6 +856,8 @@ def analytics_summary_route(db: Session = Depends(get_db)):
         "total_comments": total_comments,
         "aggregate_engagement_rate": avg_engagement,
         "cohorts": cohorts,
+        "top_performers": [_performer(m) for m in metrics[:5]],
+        "bottom_performers": [_performer(m) for m in reversed(metrics[5:][-5:])],
     }
 
 
@@ -810,11 +891,11 @@ def create_video_project(payload: VideoProjectCreateRequest, db: Session = Depen
     existing = db.scalar(select(VideoProject).where(VideoProject.project_key == payload.project_key))
     if existing is not None:
         same = (payload.auto_discover_trend and existing.auto_discover_trend and existing.trend_query == payload.trend_query.strip()) or (not payload.auto_discover_trend and not existing.auto_discover_trend and existing.topic == payload.topic.strip())
-        same = same and existing.trend_max_results == payload.trend_max_results and existing.video_format == payload.video_format and existing.target_seconds == payload.target_seconds and existing.scene_count == payload.scene_count and existing.audience == payload.audience and existing.tone == payload.tone and existing.confirm_pexels_license == payload.confirm_pexels_license and existing.confirm_pexels_repeat_use == payload.confirm_pexels_repeat_use and existing.use_voiceover == payload.use_voiceover
+        same = same and existing.trend_max_results == payload.trend_max_results and existing.video_format == payload.video_format and existing.target_seconds == payload.target_seconds and existing.scene_count == payload.scene_count and existing.audience == payload.audience and existing.tone == payload.tone and existing.confirm_pexels_license == payload.confirm_pexels_license and existing.confirm_pexels_repeat_use == payload.confirm_pexels_repeat_use and existing.use_voiceover == payload.use_voiceover and existing.review_required == payload.review_required
         if not same:
             raise HTTPException(409, "project_key already exists with different settings")
         return {**_project_summary(existing, db), "idempotent_replay": True}
-    project = VideoProject(project_key=payload.project_key, topic=payload.topic.strip(), auto_discover_trend=payload.auto_discover_trend, trend_query=payload.trend_query.strip(), trend_max_results=payload.trend_max_results, video_format=payload.video_format, target_seconds=payload.target_seconds, audience=payload.audience, tone=payload.tone, scene_count=payload.scene_count, confirm_pexels_license=True, confirm_pexels_repeat_use=payload.confirm_pexels_repeat_use, use_voiceover=payload.use_voiceover, status="queued")
+    project = VideoProject(project_key=payload.project_key, topic=payload.topic.strip(), auto_discover_trend=payload.auto_discover_trend, trend_query=payload.trend_query.strip(), trend_max_results=payload.trend_max_results, video_format=payload.video_format, target_seconds=payload.target_seconds, audience=payload.audience, tone=payload.tone, scene_count=payload.scene_count, confirm_pexels_license=True, confirm_pexels_repeat_use=payload.confirm_pexels_repeat_use, use_voiceover=payload.use_voiceover, review_required=payload.review_required, status="queued")
     db.add(project)
     db.commit()
     db.refresh(project)
@@ -1075,15 +1156,7 @@ def create_render(payload: RenderRequest, db: Session = Depends(get_db)):
             raise HTTPException(422, "Subtitle times must fit inside the trimmed clip")
     options = payload.model_dump(mode="json", exclude={"asset_id", "preset", "content_pack_id"})
     if payload.content_pack_id is not None:
-        pack = db.get(ContentPack, payload.content_pack_id)
-        if pack is None:
-            raise HTTPException(404, "Content pack not found")
-        if pack.voiceover_status != "ready" or not pack.voiceover_path:
-            raise HTTPException(409, "Generate the content pack voiceover before attaching it to a render")
-        voice_path = Path(pack.voiceover_path).resolve()
-        if settings.media_dir.resolve() not in voice_path.parents or not voice_path.is_file():
-            raise HTTPException(409, "Generated voiceover is missing or outside media storage")
-        options["voiceover_path"] = str(voice_path)
+        raise HTTPException(410, "VyralX renders are subtitle-only; content-pack voiceovers are disabled")
     job = RenderJob(
         asset_id=asset.id,
         preset=payload.preset,
@@ -1321,6 +1394,8 @@ def agent_manifest():
         "readiness_url": "/ready",
         "integration_status_url": "/api/integrations",
         "authentication": {"schemes": ["Bearer", "X-API-Key"]},
+        "project_review_contract": {"version": 1, "persistent_review_required": True,
+                                    "blocks_autonomous_publish": True},
         "capabilities": [
             {"id": "universe.task.execute", "method": "POST", "path": "/v1/task/execute"},
             {"id": "universe.task.status", "method": "GET", "path": "/v1/task/{task_id}"},
@@ -1330,7 +1405,6 @@ def agent_manifest():
             {"id": "discover.pexels", "method": "POST", "path": "/api/discover/pexels"},
             {"id": "asset.import.pexels", "method": "POST", "path": "/api/assets/import/pexels"},
             {"id": "content.generate", "method": "POST", "path": "/api/content/generate"},
-            {"id": "content.voiceover", "method": "POST", "path": "/api/content/{content_id}/voiceover"},
             {"id": "project.create", "method": "POST", "path": "/api/projects"},
             {"id": "project.status", "method": "GET", "path": "/api/projects/{project_id}"},
             {"id": "project.retry", "method": "POST", "path": "/api/projects/{project_id}/retry"},
@@ -1440,7 +1514,11 @@ def discover_unsplash_route(payload: dict):
         results = search_photos(query, orientation=orientation, per_page=per_page)
         return {"query": query, "count": len(results), "items": results}
     except Exception as exc:
-        raise HTTPException(502, f"Unsplash search failed: {exc}") from exc
+        log.warning("Unsplash search failed: %s", exc)
+        raise HTTPException(
+            502,
+            "Unsplash photo search is temporarily unavailable; try again later or check provider configuration.",
+        ) from None
 
 
 @app.post("/api/assets/import/unsplash", status_code=201, dependencies=[Depends(require_api_key)])
@@ -1612,36 +1690,11 @@ def import_pexels_asset(payload: PexelsImportRequest, db: Session = Depends(get_
 
 @app.post("/api/content/{content_id}/voiceover", status_code=202, dependencies=[Depends(require_api_key)])
 def generate_content_voiceover(content_id: int, db: Session = Depends(get_db)):
-    """Synthesize the original script through the configured Inference TTS gateway."""
+    """Retired endpoint retained to return an explicit policy response."""
     record = db.get(ContentPack, content_id)
     if record is None:
         raise HTTPException(404, "Content pack not found")
-    pack = json.loads(record.pack_json)
-    voiceover_text = str(pack.get("voiceover") or pack.get("script") or "").strip()
-    if not voiceover_text:
-        raise HTTPException(422, "Content pack contains no voiceover script")
-    try:
-        result = synthesize_voiceover(voiceover_text)
-        record.voiceover_path = str(result["file_path"])
-        record.voiceover_status = "ready"
-        db.commit()
-        return {
-            "content_pack_id": record.id,
-            "voiceover_status": record.voiceover_status,
-            "bytes": result["bytes"],
-            "message": "Voiceover ready; pass content_pack_id to POST /api/render",
-        }
-    except ValueError as exc:
-        db.rollback()
-        raise HTTPException(422, str(exc)) from None
-    except Exception as exc:
-        db.rollback()
-        record = db.get(ContentPack, content_id)
-        if record is not None:
-            record.voiceover_status = "failed"
-            db.commit()
-        log.error("Voiceover synthesis failed (error_type=%s)", type(exc).__name__)
-        raise HTTPException(502, "Voiceover synthesis failed; check Inference TTS configuration and logs") from None
+    raise HTTPException(410, "VyralX renders are subtitle-only; voiceover and narration are disabled")
 
 
 @app.post("/api/thumbnails", status_code=201, dependencies=[Depends(require_api_key)])
@@ -1911,8 +1964,6 @@ _TASK_ACTION_ALIASES = {
     "content.generate": "content.generate",
     "vyralx.content.generate": "content.generate",
     "video.content.generate": "content.generate",
-    "content.voiceover": "content.voiceover",
-    "vyralx.content.voiceover": "content.voiceover",
     "project.create": "project.create",
     "vyralx.project.create": "project.create",
     "video.project.create": "project.create",
@@ -1979,6 +2030,8 @@ def execute_friday_universe_task(
          if item and item.strip().lower() in _TASK_ACTION_ALIASES),
         None,
     )
+    if action_norm in {"content.voiceover", "vyralx.content.voiceover"}:
+        raise HTTPException(410, "VyralX renders are subtitle-only; voiceover and narration are disabled")
     if resolved_type is None:
         raise HTTPException(
             422,
@@ -2113,8 +2166,6 @@ def submit_agent_task(payload: AgentTaskRequest, db: Session = Depends(get_db)):
             PexelsSearchRequest.model_validate(payload.input)
         elif payload.task_type == "content.generate":
             ContentGenerationRequest.model_validate(payload.input)
-        elif payload.task_type == "content.voiceover":
-            ContentVoiceoverRequest.model_validate(payload.input)
         elif payload.task_type == "project.create":
             VideoProjectCreateRequest.model_validate(payload.input)
         elif payload.task_type == "render.create":
@@ -2347,3 +2398,31 @@ app.include_router(retention_router, prefix="/api/v1")
 # --- Real Media & Growth Engines (ClaudeAds, TopRank, OpenHiggsfield, Hyperframes) ---
 from app.services.real_media_routes import router as real_media_router
 app.include_router(real_media_router, prefix="/api/v1/vyralx")
+
+# --- IG Corpus Channel Strategy Integration (TASK-IG3-VYR-01) ---
+from app.services.channel_strategy import router as channel_strategy_router
+app.include_router(channel_strategy_router, prefix="/api/v1", tags=["IG Corpus Strategy"])
+# --- IG Corpus Stick-Figure Explainer Integration (TASK-IG3-VYR-02) ---
+from app.services.stick_figure import router as stick_figure_router
+app.include_router(stick_figure_router, prefix="/api/v1", tags=["IG Corpus Stick Figure"])
+# --- What-If Narrated Story Integration (TASK-VYR-069) ---
+from app.services.what_if import router as what_if_router
+app.include_router(what_if_router, prefix="/api/v1", tags=["What-If Narrated Story"])
+# --- IG Corpus Reddit Story Sourcing Integration (TASK-IG3-VYR-03) ---
+from app.services.reddit_trends import router as reddit_trends_router
+app.include_router(reddit_trends_router, prefix="/api/v1", tags=["IG Corpus Reddit Trends"])
+# --- IG Corpus Competitor-Ad Intelligence Integration (TASK-IG3-VYR-04) ---
+from app.services.competitor_ads import router as competitor_ads_router
+app.include_router(competitor_ads_router, prefix="/api/v1", tags=["IG Corpus Competitor Ads"])
+# --- IG Corpus Take Verification Integration (TASK-IG3-VYR-05) ---
+from app.services.take_verification import router as take_verification_router
+app.include_router(take_verification_router, prefix="/api/v1", tags=["IG Corpus Take Verification"])
+# --- IG Corpus Motion Templates Integration (TASK-IG3-VYR-07) ---
+from app.services.motion_templates import router as motion_templates_router
+app.include_router(motion_templates_router, prefix="/api/v1", tags=["IG Corpus Motion Templates"])
+# --- IG Corpus Idea Generator Integration (TASK-IG3-VYR-08) ---
+from app.services.idea_generator import router as idea_generator_router
+app.include_router(idea_generator_router, prefix="/api/v1", tags=["IG Corpus Idea Generator"])
+# --- IG Corpus Production Rules Integration (TASK-IG3-VYR-09) ---
+from app.services.production_rules import router as production_rules_router
+app.include_router(production_rules_router, prefix="/api/v1", tags=["IG Corpus Production Rules"])

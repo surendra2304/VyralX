@@ -26,7 +26,9 @@ def configured_peers() -> dict[str, Peer]:
         "friday": (settings.friday_url, settings.friday_api_key),
         "inference": (settings.inference_url, settings.inference_api_key),
         "intelx": (settings.intelx_url, settings.intelx_api_key),
-        "memora": (settings.memora_url, settings.memora_api_key),
+        # TASK-MEM-005-R1: present VyralX's own Memora credential, never
+        # MEMORA_API_KEY (Memora's own key).
+        "memora": (settings.memora_url, settings.vyralx_memora_api_key or settings.vyralx_api_key),
         "stratex": (getattr(settings, "stratex_url", ""), getattr(settings, "stratex_api_key", "")),
         "forge": (getattr(settings, "forge_url", ""), getattr(settings, "forge_api_key", "")),
         "cortex": (getattr(settings, "cortex_url", ""), getattr(settings, "cortex_api_key", "")),
@@ -105,6 +107,39 @@ def post_peer_json(
         raise RuntimeError(f"FRIDAY peer {name!r} returned HTTP {exc.response.status_code}") from None
     except httpx.RequestError as exc:
         raise RuntimeError(f"FRIDAY peer {name!r} request failed ({type(exc).__name__})") from None
+
+
+def post_friday_task_completion(
+    *, task_id: str, status: str, result: str = "", error: str = "",
+) -> dict[str, Any]:
+    """Report a terminal VyralX task using VyralX's own mesh identity key."""
+    settings = get_settings()
+    base_url = str(settings.friday_url or "").strip().rstrip("/")
+    api_key = str(
+        getattr(settings, "vyralx_api_key", "") or settings.api_key or ""
+    ).strip()
+    if not base_url or not api_key:
+        raise RuntimeError("FRIDAY completion callback URL or VyralX API key is not configured")
+    response = httpx.post(
+        f"{base_url}/api/v1/dispatch/completions",
+        headers={
+            "X-Agent-Name": "VyralX",
+            "X-API-Key": api_key,
+            "Content-Type": "application/json",
+        },
+        # Older FRIDAY deployments expose this callback as query parameters;
+        # the authenticated JSON endpoint ignores these extras. Sending both
+        # keeps mixed-version fleets interoperable during rolling deployment.
+        params={"task_id": task_id, "status": status, "result": result, "error": error},
+        json={"task_id": task_id, "status": status, "result": result, "error": error},
+        timeout=5.0,
+        follow_redirects=False,
+    )
+    response.raise_for_status()
+    data = response.json() if response.content else {}
+    if not isinstance(data, dict):
+        raise RuntimeError("FRIDAY completion callback returned a non-object response")
+    return data
 
 def get_peer_json(
     name: str,

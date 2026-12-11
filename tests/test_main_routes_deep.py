@@ -202,11 +202,11 @@ def test_import_pexels_asset_endpoint(tmp_path: Path, monkeypatch: pytest.Monkey
         db.commit()
 
 
-def test_generate_content_voiceover_endpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def test_generate_content_voiceover_endpoint_is_retired(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     # 1. Content pack 404
     assert client.post("/api/content/999999/voiceover").status_code == 404
 
-    # 2. Empty script -> 422
+    # 2. Existing packs receive an explicit retired endpoint response.
     with SessionLocal() as db:
         pack_empty = ContentPack(
             topic="No script",
@@ -219,7 +219,7 @@ def test_generate_content_voiceover_endpoint(tmp_path: Path, monkeypatch: pytest
         empty_id = pack_empty.id
 
     try:
-        assert client.post(f"/api/content/{empty_id}/voiceover").status_code == 422
+        assert client.post(f"/api/content/{empty_id}/voiceover").status_code == 410
     finally:
         with SessionLocal() as db:
             p = db.get(ContentPack, empty_id)
@@ -239,24 +239,14 @@ def test_generate_content_voiceover_endpoint(tmp_path: Path, monkeypatch: pytest
         db.commit()
         valid_id = pack_valid.id
 
-    fake_vo = tmp_path / "voiceover.wav"
-    fake_vo.write_bytes(b"WAVE" * 100)
-
-    monkeypatch.setattr(
-        "app.main.synthesize_voiceover",
-        lambda text: {"file_path": str(fake_vo), "bytes": 400},
-    )
-
     try:
         res = client.post(f"/api/content/{valid_id}/voiceover")
-        assert res.status_code == 202
-        assert res.json()["voiceover_status"] == "ready"
-        assert res.json()["bytes"] == 400
+        assert res.status_code == 410
 
         with SessionLocal() as db:
             refreshed = db.get(ContentPack, valid_id)
-            assert refreshed.voiceover_status == "ready"
-            assert refreshed.voiceover_path == str(fake_vo)
+            assert refreshed.voiceover_status != "ready"
+            assert refreshed.voiceover_path == ""
     finally:
         with SessionLocal() as db:
             p = db.get(ContentPack, valid_id)

@@ -14,6 +14,10 @@ client = TestClient(app)
 def test_health_and_dashboard():
     assert client.get("/health").json()["service"] == "vyralx"
     assert "VyralX Control Room" in client.get("/").text
+    dashboard = client.get("/").text
+    assert "Subtitle-only video policy" in dashboard
+    assert "Every VyralX video uses on-screen subtitles only" in dashboard
+    assert "Generate voiceover" not in dashboard
 
 def test_pending_publish_listing_exposes_final_description_and_tags():
     from app.database import SessionLocal
@@ -422,7 +426,7 @@ def test_video_project_api_is_idempotent_and_requires_license_confirmation():
         "target_seconds": 30,
         "scene_count": 3,
         "confirm_pexels_license": True,
-        "use_voiceover": True,
+        "use_voiceover": False,
     }
     try:
         denied = client.post("/api/projects", json={**payload, "confirm_pexels_license": False})
@@ -431,6 +435,7 @@ def test_video_project_api_is_idempotent_and_requires_license_confirmation():
         assert created.status_code == 202
         result = created.json()
         assert result["status"] == "queued"
+        assert result["use_voiceover"] is False
         assert result["project_key"] == key
         replay = client.post("/api/projects", json=payload)
         assert replay.status_code == 202
@@ -440,6 +445,9 @@ def test_video_project_api_is_idempotent_and_requires_license_confirmation():
         polled = client.get("/api/projects/" + str(result["project_id"]))
         assert polled.status_code == 200
         assert polled.json()["status"] == "queued"
+        assert client.post("/api/projects", json={**payload, "project_key": key + "-voice", "use_voiceover": True}).status_code == 422
+        assert client.post("/api/projects", json={**payload, "project_key": key + "-voice", "use_voiceover": True}).status_code == 422
+        assert client.post("/api/projects", json={**payload, "project_key": key + "-voice", "use_voiceover": True}).status_code == 422
     finally:
         with SessionLocal() as db:
             db.query(VideoProject).filter(VideoProject.project_key == key).delete()

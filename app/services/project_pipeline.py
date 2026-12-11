@@ -26,9 +26,8 @@ from app.services.thumbnail import extract_thumbnail
 from app.services.rights import is_project_scene_publishable
 from app.services.project_quality import build_project_quality_report
 from app.services.media_quality import analyze_media_signals
+from app.services.take_verification import detect_bad_takes, verify_render_signals
 from app.services.intelx import normalize_intelx_reports
-from app.services.voiceover import synthesize_voiceover, synthesize_voiceover_with_captions
-from app.services.forced_alignment import ForcedAlignmentError, align_word_timestamps
 
 log = logging.getLogger("vyralx.projects")
 
@@ -705,7 +704,7 @@ def sync_project_memory(project_id: int, db: Session) -> dict:
 
 
 def execute_project_pipeline(project_id: int, db: Session) -> None:
-    """Generate script, source licensed stock scenes, narrate, render, and record output."""
+    """Generate script, source licensed stock scenes, caption, add BGM, and render."""
     settings = get_settings()
     project = db.get(VideoProject, project_id)
     if project is None:
@@ -714,6 +713,10 @@ def execute_project_pipeline(project_id: int, db: Session) -> None:
     output_path: Path | None = None
     render_job: RenderJob | None = None
     try:
+        # Normalize legacy queued rows before any content or media work.
+        if project.use_voiceover:
+            project.use_voiceover = False
+            db.commit()
         project.status = "running"
         project.started_at = project.started_at or utcnow()
         project.updated_at = utcnow()
@@ -728,104 +731,9 @@ def execute_project_pipeline(project_id: int, db: Session) -> None:
             raise ValueError("Inference produced an empty script")
         assets = _ensure_scene_assets(project, pack, db)
 
-        caption_text = str(pack.get("voiceover") or script) if project.use_voiceover else script
+        caption_text = script
         segments: list[dict] | None = None
-        caption_alignment_status = "estimated" if project.use_voiceover else "not_applicable"
-        voice_path = ""
-        if project.use_voiceover:
-            existing_voice = Path(content_record.voiceover_path).resolve() if content_record.voiceover_path else None
-            if (
-                content_record.voiceover_status == "ready"
-                and existing_voice is not None
-                and settings.media_dir.resolve() in existing_voice.parents
-                and existing_voice.is_file()
-            ):
-                voice_path = str(existing_voice)
-                cached_segments = pack.get("caption_segments")
-                if (
-                    isinstance(cached_segments, list)
-                    and cached_segments
-                    and pack.get("caption_alignment_status") in {"measured_chunk", "word_forced"}
-                ):
-                    segments = cached_segments
-                    caption_alignment_status = str(
-                        pack.get("caption_alignment_status") or "measured_chunk"
-                    )
-            else:
-                provider = str(getattr(settings, "tts_provider", "espeak")).strip().lower()
-                if provider == "espeak":
-                    voice = synthesize_voiceover_with_captions(
-                        caption_text,
-                        target_seconds=project.target_seconds,
-                    )
-                    voice_path = str(voice["file_path"])
-                    generated_segments = voice.get("caption_segments")
-                    if not isinstance(generated_segments, list) or not generated_segments:
-                        raise RuntimeError("Measured voiceover did not return caption timing segments")
-                    segments = generated_segments
-                    caption_alignment_status = str(
-                        voice.get("caption_alignment_status") or "estimated"
-                    )
-                    pack["caption_segments"] = segments
-                else:
-                    chosen_voice = pack.get("voice_id")
-                    if not chosen_voice:
-                        topic_low = project.topic.lower()
-                        if any(w in topic_low for w in ("psych", "mind", "trick", "liar", "dark", "secret", "fbi")):
-                            chosen_voice = "N2lVS1w4EtoT3dr4eOWO"
-                        else:
-                            chosen_voice = "JBFqnCBsd6RMkjVDRZzb"
-                    voice = synthesize_voiceover(caption_text, target_seconds=project.target_seconds, voice_id=chosen_voice)
-                    voice_path = str(voice["file_path"])
-                    if isinstance(voice.get("caption_segments"), list) and voice["caption_segments"]:
-                        segments = voice["caption_segments"]
-                        caption_alignment_status = str(voice.get("caption_alignment_status") or "word_forced")
-                        pack["caption_segments"] = segments
-                    else:
-                        pack.pop("caption_segments", None)
-                        caption_alignment_status = "estimated"
-                pack["caption_alignment_status"] = caption_alignment_status
-                content_record.voiceover_path = voice_path
-                content_record.voiceover_status = "ready"
-                content_record.pack_json = json.dumps(pack, ensure_ascii=False)
-                db.commit()
-
-        voiceover_duration: float | None = None
-        if project.use_voiceover:
-            voiceover_metadata = probe_media(voice_path)
-            voiceover_duration = float(voiceover_metadata.get("duration_seconds") or 0)
-            if (
-                not math.isfinite(voiceover_duration)
-                or voiceover_duration <= 0
-                or int(voiceover_metadata.get("audio_stream_count") or 0) < 1
-            ):
-                raise RuntimeError("Narration file is not readable audio with a positive duration")
-
-        alignment_url = str(getattr(settings, "caption_alignment_url", "") or "").strip()
-        if (
-            project.use_voiceover
-            and alignment_url
-            and voice_path
-            and caption_alignment_status != "word_forced"
-        ):
-            try:
-                aligned_segments = align_word_timestamps(
-                    voice_path,
-                    caption_text,
-                    duration_seconds=voiceover_duration or 0,
-                )
-                if not aligned_segments:
-                    raise ForcedAlignmentError("Word-level alignment produced no caption cues")
-                segments = aligned_segments
-                caption_alignment_status = "word_forced"
-                pack["caption_segments"] = segments
-                log.info("Word-level caption alignment verified project_id=%s", project.id)
-            except ForcedAlignmentError as exc:
-                caption_alignment_status = "alignment_fallback"
-                log.warning("Word-level alignment unavailable project_id=%s: %s", project.id, exc)
-            pack["caption_alignment_status"] = caption_alignment_status
-            content_record.pack_json = json.dumps(pack, ensure_ascii=False)
-            db.commit()
+        caption_alignment_status = "estimated"
 
         if segments is None:
             is_fast_paced = any(w in str(project.tone).lower() for w in ("viral", "capcut", "kinetic", "fast", "punchy"))
@@ -837,13 +745,6 @@ def execute_project_pipeline(project_id: int, db: Session) -> None:
                 max_words_per_cue=max_words,
                 max_chars=max_c,
             )
-            if project.use_voiceover:
-                if caption_alignment_status != "alignment_fallback":
-                    caption_alignment_status = "estimated"
-                pack.pop("caption_segments", None)
-                pack["caption_alignment_status"] = caption_alignment_status
-                content_record.pack_json = json.dumps(pack, ensure_ascii=False)
-                db.commit()
         subtitle_dir = settings.data_dir / "subtitles"
         subtitle_dir.mkdir(parents=True, exist_ok=True)
         subtitle_path = subtitle_dir / f"project-{project.id}-attempt-{project.attempts}.srt"
@@ -856,31 +757,21 @@ def execute_project_pipeline(project_id: int, db: Session) -> None:
             log.debug("ASS styled captions generation skipped: %s", ass_exc)
 
         bgm_path: Path | None = None
-        if project.use_voiceover:
-            bgm_dir = settings.media_dir / "music"
-            bgm_dir.mkdir(parents=True, exist_ok=True)
-            bgm_file = bgm_dir / f"bgm-project-{project.id}-attempt-{project.attempts}.m4a"
-            try:
-                from app.services.audio_mixer import synthesize_ambient_pad_bgm
-                mood = (
-                    "cyber_futuristic"
-                    if any(w in project.topic.lower() for w in ("tech", "ai", "robot", "future", "cyber"))
-                    else "suspense_mystery"
-                )
-                synthesize_ambient_pad_bgm(bgm_file, project.target_seconds + 3.0, mood=mood)
-                if bgm_file.is_file() and bgm_file.stat().st_size > 0:
-                    bgm_path = bgm_file
-            except Exception as bgm_exc:
-                log.warning("BGM synthesis skipped for project %s: %s", project.id, bgm_exc)
-                bgm_path = None
+        bgm_dir = settings.media_dir / "music"
+        bgm_dir.mkdir(parents=True, exist_ok=True)
+        bgm_file = bgm_dir / f"bgm-project-{project.id}-attempt-{project.attempts}.m4a"
+        from app.services.audio_mixer import synthesize_ambient_pad_bgm
+        mood = (
+            "cyber_futuristic"
+            if any(w in project.topic.lower() for w in ("tech", "ai", "robot", "future", "cyber"))
+            else "suspense_mystery"
+        )
+        synthesize_ambient_pad_bgm(bgm_file, project.target_seconds + 3.0, mood=mood)
+        if not bgm_file.is_file() or bgm_file.stat().st_size <= 0:
+            raise RuntimeError("Mandatory background music was not generated")
+        bgm_path = bgm_file
 
         render_target_seconds = project.target_seconds
-        if project.use_voiceover and voiceover_duration and voiceover_duration > 0:
-            # Never pad a silent tail: dead air after the narration hurts retention
-            # and trips the publish-time silence gate. Follow the narration length.
-            render_target_seconds = max(15, math.ceil(voiceover_duration + 0.8))
-            project.target_seconds = render_target_seconds
-            db.commit()
 
         fit_mode = "crop" if project.video_format == "shorts" else "pad" 
 
@@ -894,7 +785,9 @@ def execute_project_pipeline(project_id: int, db: Session) -> None:
                 "project_id": project.id,
                 "montage_asset_ids": [asset.id for asset in assets],
                 "subtitle_segments": segments,
-                "voiceover_path": voice_path,
+                "voiceover_path": "",
+                "use_voiceover": False,
+                "bgm_path": str(bgm_path),
                 "fit_mode": fit_mode,
                 "target_seconds": render_target_seconds,
             }, ensure_ascii=False),
@@ -911,10 +804,14 @@ def execute_project_pipeline(project_id: int, db: Session) -> None:
         db.refresh(render_job)
         db.refresh(project)
 
-        output_path = settings.render_dir / f"{project.project_key}-attempt-{project.attempts}.mp4"
-        enable_motion = getattr(settings, "render_enable_ken_burns", True)
-        has_stills = any(Path(a.file_path).suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"} for a in assets)
-        enable_motion = bool(enable_motion and has_stills)
+        output_path = settings.render_dir / f"{project.project_key}-attempt-{project.attempts}.mp4"
+
+        enable_motion = getattr(settings, "render_enable_ken_burns", True)
+
+        has_stills = any(Path(a.file_path).suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"} for a in assets)
+
+        enable_motion = bool(enable_motion and has_stills)
+
         rendered = render_montage(
             [asset.file_path for asset in assets],
             output_path,
@@ -922,7 +819,7 @@ def execute_project_pipeline(project_id: int, db: Session) -> None:
             target_seconds=render_target_seconds,
             fit_mode=fit_mode,
             subtitle_file=subtitle_path,
-            voiceover_path=voice_path or None,
+            voiceover_path=None,
             bgm_path=bgm_path,
             bgm_volume=0.20,
             ducking_attenuation_db=-18.0,
@@ -952,8 +849,8 @@ def execute_project_pipeline(project_id: int, db: Session) -> None:
             raise RuntimeError(f"Rendered duration {actual_duration:.2f}s differs from target {project.target_seconds}s")
         if int(metadata.get("width") or 0) != expected_width or int(metadata.get("height") or 0) != expected_height:
             raise RuntimeError("Rendered dimensions do not match the selected video format")
-        if project.use_voiceover and int(metadata.get("audio_stream_count") or 0) < 1:
-            raise RuntimeError("Voiceover was requested but the rendered video has no audio stream")
+        if int(metadata.get("audio_stream_count") or 0) < 1:
+            raise RuntimeError("Mandatory background music is missing from the rendered video")
         thumbnail = settings.render_dir / f"{project.project_key}-thumbnail.jpg"
         from app.services.thumbnail import create_viral_thumbnail
         thumb_lines = [project.topic[:20], project.topic[20:45]] if len(project.topic) > 20 else [project.topic]
@@ -1021,9 +918,9 @@ def execute_project_pipeline(project_id: int, db: Session) -> None:
             actual_width=int(metadata.get("width") or 0),
             actual_height=int(metadata.get("height") or 0),
             audio_stream_count=int(metadata.get("audio_stream_count") or 0),
-            voiceover_requested=project.use_voiceover,
-            voiceover_path=voice_path or None,
-            voiceover_duration=voiceover_duration,
+            voiceover_requested=False,
+            voiceover_path=None,
+            voiceover_duration=None,
             subtitle_path=subtitle_path,
             subtitle_segments=segments,
             caption_text=caption_text,
@@ -1037,6 +934,26 @@ def execute_project_pipeline(project_id: int, db: Session) -> None:
             "file_size_bytes": Path(rendered).stat().st_size if Path(rendered).is_file() else 0,
             "algorithm": "sha256",
         }
+        # TASK-VYR-061: blank-frame self-verification of the held
+        # render, judged by take_verification.blank_gate over the
+        # black intervals the signal scan above already measured —
+        # one shared blank standard for the pipeline and the gate.
+        # An unavailable scan records passed=None, never a pass.
+        qa_report["blank_self_verification"] = verify_render_signals(
+            signal_analysis.get("black_intervals")
+            if signal_analysis.get("status") == "analyzed" else None,
+            duration_s=actual_duration,
+        )
+        # TASK-VYR-060: automatic bad-take detection per render
+        # segment — black / silence overlap per caption cue, plus
+        # timed-word delivery where carried, judged by
+        # take_verification.detect_bad_takes over the signal scan
+        # above. An unavailable scan records passed=None, never
+        # a pass; loudness / clipping ride as whole-render
+        # context, never as per-segment judgements.
+        qa_report["bad_take_detection"] = detect_bad_takes(
+            segments, signal_analysis,
+        )
         pack["production_qa"] = qa_report
         content_record.pack_json = json.dumps(pack, ensure_ascii=False)
         render_job.status = "completed"
@@ -1056,36 +973,8 @@ def execute_project_pipeline(project_id: int, db: Session) -> None:
         )
         sync_project_memory(project.id, db)
 
-        # Autonomous mode: queue the rendered video for upload without a manual
-        # approval click, but only when the operator explicitly opted in.
-        if bool(getattr(settings, "autonomous_auto_publish", False)):
-            try:
-                title = str((pack.get("title_options") or [project.topic])[0])[:100]
-                if not title.strip():
-                    title = (project.topic or "VyralX video")[:100]
-                description = str(pack.get("description") or pack.get("script") or "")
-                cta = (getattr(settings, "channel_call_to_action", "") or "").strip()
-                if cta and cta not in description:
-                    description = (description + "\n\n" + cta).strip()
-                tags = [str(t) for t in (pack.get("tags") or []) if t][:30]
-                publish_job = PublishJob(
-                    asset_id=assets[0].id,
-                    render_job_id=render_job.id,
-                    title=title,
-                    description=description[:4900],
-                    tags_json=json.dumps(tags),
-                    privacy_status=str(getattr(settings, "autonomous_publish_privacy", "public")),
-                    status="queued",
-                    approved_at=utcnow(),
-                )
-                db.add(publish_job)
-                db.commit()
-                log.info(
-                    "Auto-publish queued project_id=%s publish_job_id=%s privacy=%s",
-                    project.id, publish_job.id, publish_job.privacy_status,
-                )
-            except Exception as ap_exc:
-                log.warning("Auto-publish queueing failed project_id=%s: %s", project.id, ap_exc)
+        # Rendering never implies permission to publish. All projects remain
+        # in the review queue until a separate explicit publish request.
 
         try:
             from app.services.echo import dispatch_echo_notification
